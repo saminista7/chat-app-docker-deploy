@@ -10,6 +10,7 @@
 import asyncio
 import json
 import sys
+import time
 import urllib.request
 import uuid
 
@@ -75,8 +76,13 @@ def main():
     print("ok: /metrics is not reachable from outside")
 
     if "--skip-monitoring" not in sys.argv:
-        targets = get("http://localhost:9090/api/v1/targets")["data"]["activeTargets"]
-        up = [t for t in targets if t["labels"]["job"] == "chat" and t["health"] == "up"]
+        up = []
+        for _ in range(30):   # Prometheus needs a moment to discover and scrape the containers
+            targets = get("http://localhost:9090/api/v1/targets")["data"]["activeTargets"]
+            up = [t for t in targets if t["labels"]["job"] == "chat" and t["health"] == "up"]
+            if len(up) == 2:
+                break
+            time.sleep(2)
         assert len(up) == 2, f"expected 2 healthy scrape targets, got {len(up)}"
         print("ok: Prometheus is scraping both app containers")
 
