@@ -1,0 +1,108 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Lint and unit tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - run: pip install -q -r requirements-dev.txt
+      - run: ruff check .
+      - run: pytest -q
+      - name: Lint the Dockerfile
+        run: docker run --rm -i hadolint/hadolint:v2.12.0 < Dockerfile
+      - name: Check the nginx config parses
+        run: |
+          docker run --rm --add-host app:127.0.0.1 \
+            -v "$PWD/nginx/nginx.conf:/etc/nginx/nginx.conf:ro" nginx:1.27-alpine nginx -t
+      - name: Check the Prometheus config and alert rules
+        run: |
+          docker run --rm --entrypoint promtool -v "$PWD/monitoring:/etc/prometheus:ro" \
+            prom/prometheus:v2.55.1 check config /etc/prometheus/prometheus.yml
+
+  stack:
+    name: Run the whole stack and test it
+    runs-on: ubuntu-24.04
+    needs: test
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -q websockets
+
+      - name: Build the image
+        run: |
+          docker build -t chat-app:v1 .
+          docker tag chat-app:v1 chat-app:v2
+
+      - name: Scan the image (fails on fixable HIGH or CRITICAL)
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            ghcr.io/aquasecurity/trivy:0.58.1 image \
+            --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --no-progress chat-app:v1
+
+      - name: Start everything
+        run: |
+          APP_TAG=v1 docker compose up -d --no-build --wait --wait-timeout 120
+          echo v1 > .deployed_tag
+          docker compose ps
+
+      - name: Smoke test (two users on two containers)
+        run: |
+          sleep 10   # give Prometheus two scrape intervals
+          python scripts/smoke_test.py
+
+      - name: Deploy v2 with the deploy script
+        run: |
+          ./scripts/deploy.sh v2
+          test "$(cat .deployed_tag)" = "v2"
+          python scripts/smoke_test.py --skip-monitoring
+
+      - name: Deploy a broken image and check the script rolls back
+        run: |
+          # An image that starts but is not the chat app, so its health check can never pass.
+          docker tag redis:7.4-alpine chat-app:broken
+          if ./scripts/deploy.sh broken; then
+            echo "the broken deploy was accepted"; exit 1
+          fi
+          test "$(cat .deployed_tag)" = "v2"
+          docker compose ps
+          python scripts/smoke_test.py --skip-monitoring
+
+      - name: Logs on failure
+        if: failure()
+        run: |
+          docker compose ps -a
+          docker compose logs --tail=60
+
+      - name: Publish the image
+        if: github.ref == 'refs/heads/main'
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          IMAGE="ghcr.io/${{ github.repository_owner }}/chat-app"
+          docker tag chat-app:v1 "$IMAGE:${GITHUB_SHA::12}"
+          docker tag chat-app:v1 "$IMAGE:latest"
+          docker push "$IMAGE:${GITHUB_SHA::12}"
+          docker push "$IMAGE:latest"

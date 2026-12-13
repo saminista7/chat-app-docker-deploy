@@ -1,0 +1,23 @@
+groups:
+  - name: chat
+    rules:
+      - alert: ChatServerDown
+        expr: up{job="chat"} == 0
+        for: 1m
+        labels: { severity: page }
+        annotations:
+          summary: "A chat server has been unreachable for a minute"
+
+      - alert: FewerServersThanExpected
+        expr: count(up{job="chat"} == 1) < 2
+        for: 2m
+        labels: { severity: warn }
+        annotations:
+          summary: "Fewer than two chat servers are running"
+
+      - alert: ManyRejectedMessages
+        expr: sum(rate(chat_messages_rejected_total[5m])) > 1
+        for: 5m
+        labels: { severity: warn }
+        annotations:
+          summary: "More than one message per second is failing validation"
